@@ -12,6 +12,7 @@ import { api } from '../services/api';
 import type { NodeUptimeStats as ServerNodeStats } from '../services/api';
 import { UptimeWebSocket, type UptimeUpdate } from '../services/websocket';
 import { TUTORIAL_TICKETS } from '../lib/tutorialTickets';
+import { createSaveEnvelope, migrateSaveState, NewerSaveVersionError, parseSavePayload, SAVE_SYSTEM_VERSION } from './saveSystem';
 
 // === Sprint 7: Buff application helper ===
 function applyBuff(buffs: ComputedBuffs, effect: { type: string; value: number; isFlat: boolean }): void {
@@ -566,6 +567,69 @@ const NPC_DEFINITIONS: NPCState[] = [
     ],
   },
 ];
+
+
+function getSaveDefaults(): any {
+  return {
+    connectedNodeId: null,
+    playerPosition: { x: 0, y: 0, z: -1, rotation: 0, pose: 'seated', isMoving: false },
+    elevatorOpen: false,
+    currentFloor: 'basement',
+    timeOfDay: 14,
+    lastSavedAt: null,
+    sessionHistory: [],
+    tutorial: { active: false, step: 'welcome', skipped: false, graduationShown: false },
+    sandboxState: { active: false, activeLabId: null, showSolution: false, showDiff: false },
+    careerSnapshot: null,
+    npcs: NPC_DEFINITIONS,
+    npcDialogue: { activeNpcId: null, currentLineIndex: 0, isOpen: false },
+    interactiveObjects: INTERACTIVE_OBJECT_DEFINITIONS,
+    weather: { current: 'clear', intensity: 0, nextChangeAt: Date.now() + 300000, lightningFlash: false },
+    ambientSound: { enabled: true, activeSounds: [] },
+    deskCustomization: { decoration: 'default', deskColor: '#f0f0f0', chairColor: '#2d2d2d', monitorCount: 3 },
+    coffeeBoost: { active: false, expiresAt: null, timeAddedMinutes: 2 },
+    shopState: { ownedItems: [], activeConsumables: [] },
+    prestigeState: { prestigeLevel: 0, prestigeMultiplier: 1.0, persistedUpgrades: [] },
+    dailyChallengeState: null,
+  };
+}
+
+function sanitizeUptimeForSave(uptime: UptimeState): UptimeState {
+  return { ...uptime, isTracking: false, sessionId: null };
+}
+
+function buildPersistedGameState(state: GameState, lastSavedAt = Date.now()): any {
+  return {
+    player: state.player,
+    settings: state.settings,
+    inventory: state.inventory,
+    activeTicket: state.activeTicket,
+    activeLab: state.activeLab,
+    availableTickets: state.availableTickets,
+    currentView: state.currentView,
+    timeOfDay: state.timeOfDay,
+    currentFloor: state.currentFloor,
+    elevatorOpen: state.elevatorOpen,
+    connectedNodeId: state.connectedNodeId,
+    playerPosition: state.playerPosition,
+    lastSavedAt,
+    uptime: sanitizeUptimeForSave(state.uptime),
+    sessionHistory: state.sessionHistory,
+    tutorial: state.tutorial,
+    sandboxState: state.sandboxState,
+    careerSnapshot: state.careerSnapshot,
+    npcs: state.npcs,
+    npcDialogue: state.npcDialogue,
+    interactiveObjects: state.interactiveObjects,
+    weather: state.weather,
+    ambientSound: state.ambientSound,
+    deskCustomization: state.deskCustomization,
+    coffeeBoost: state.coffeeBoost,
+    shopState: state.shopState,
+    prestigeState: state.prestigeState,
+    dailyChallengeState: state.dailyChallengeState,
+  };
+}
 
 // Sprint 8: Interactive object definitions
 const INTERACTIVE_OBJECT_DEFINITIONS: InteractiveObjectState[] = [
@@ -1268,7 +1332,10 @@ export const useGameStore = create<GameState>()(
       },
 
       // Elevator actions
-      setCurrentFloor: (floor) => set({ currentFloor: floor, elevatorOpen: false }),
+      setCurrentFloor: (floor) => {
+        set({ currentFloor: floor, elevatorOpen: false });
+        get().saveGame();
+      },
       openElevator: () => set({ elevatorOpen: true }),
       closeElevator: () => set({ elevatorOpen: false }),
 
@@ -1320,42 +1387,13 @@ export const useGameStore = create<GameState>()(
 
       saveGame: () => {
         try {
-          const state = get();
-          const saveData = {
-            player: state.player,
-            settings: state.settings,
-            inventory: state.inventory,
-            activeTicket: state.activeTicket,
-            activeLab: state.activeLab,
-            availableTickets: state.availableTickets,
-            currentView: state.currentView,
-            timeOfDay: state.timeOfDay,
-            currentFloor: state.currentFloor,
-            elevatorOpen: state.elevatorOpen,
-            connectedNodeId: state.connectedNodeId,
-            playerPosition: state.playerPosition,
-            lastSavedAt: Date.now(),
-            uptime: {
-              ...state.uptime,
-              isTracking: false,
-              sessionId: null,
-            },
-            sessionHistory: state.sessionHistory,
-            tutorial: state.tutorial,
-            sandboxState: state.sandboxState,
-            npcs: state.npcs,
-            interactiveObjects: state.interactiveObjects,
-            weather: state.weather,
-            ambientSound: state.ambientSound,
-            deskCustomization: state.deskCustomization,
-            coffeeBoost: state.coffeeBoost,
-            _saveVersion: 5,
-          };
+          const now = Date.now();
+          const saveData = buildPersistedGameState(get(), now);
           localStorage.setItem('netops-tower-save', JSON.stringify({
-            state: saveData,
-            version: 4,
+            state: { ...saveData, saveVersion: SAVE_SYSTEM_VERSION },
+            version: SAVE_SYSTEM_VERSION,
           }));
-          set({ lastSavedAt: saveData.lastSavedAt });
+          set({ lastSavedAt: now });
         } catch (err) {
           console.error('Failed to save game:', err);
         }
@@ -1366,33 +1404,17 @@ export const useGameStore = create<GameState>()(
           const raw = localStorage.getItem('netops-tower-save');
           if (!raw) return false;
 
-          const parsed = JSON.parse(raw);
-
-          // Handle legacy Zustand persist format (just the partialized state object)
-          let savedState: any;
-          let saveVersion = 0;
-          if (parsed.state && typeof parsed.version === 'number') {
-            savedState = parsed.state;
-            saveVersion = parsed.version;
-          } else if (parsed._saveVersion) {
-            savedState = parsed;
-            saveVersion = parsed._saveVersion;
-          } else {
-            // Old Zustand format: partialize state directly stored
-            savedState = parsed;
-            saveVersion = 0;
-          }
+          const savedState = parseSavePayload(raw, getSaveDefaults());
+          if (!savedState) return false;
 
           // Edge case: expired ticket timer
           if (savedState.activeTicket?.startedAt && savedState.activeTicket.timeLimit) {
             const elapsed = Date.now() - savedState.activeTicket.startedAt;
             const totalMs = savedState.activeTicket.timeLimit * 60 * 1000;
             if (elapsed >= totalMs) {
-              // Ticket expired — fail it
               savedState.activeTicket = null;
               savedState.activeLab = null;
               savedState.currentView = 'office';
-              // Apply reputation loss
               if (savedState.player && savedState.uptime) {
                 savedState.player.reputation = Math.max(0,
                   savedState.player.reputation - getReputationLossForFailure(savedState.uptime.totalIncidents || 0));
@@ -1405,48 +1427,10 @@ export const useGameStore = create<GameState>()(
             }
           }
 
-          // Edge case: stale uptime — always reset tracking on load
-          if (savedState.uptime) {
-            savedState.uptime = {
-              ...savedState.uptime,
-              isTracking: false,
-              sessionId: null,
-            };
-          }
+          if (savedState.uptime) savedState.uptime = sanitizeUptimeForSave(savedState.uptime);
+          if (!savedState.activeLab) savedState.activeLab = null;
+          const defaults = getSaveDefaults();
 
-          // Edge case: missing lab data
-          if (!savedState.activeLab) {
-            savedState.activeLab = null;
-          }
-
-          // Migration: fill in defaults for any missing fields from old saves
-          const defaults: any = {
-            connectedNodeId: null,
-            playerPosition: { x: 0, y: 0, z: -1, rotation: 0, pose: 'seated', isMoving: false },
-            elevatorOpen: false,
-            currentFloor: 'basement',
-            timeOfDay: 14,
-            lastSavedAt: null,
-            sessionHistory: [],
-            tutorial: { active: false, step: 'welcome', skipped: false, graduationShown: false },
-            sandboxState: { active: false, activeLabId: null, showSolution: false, showDiff: false },
-            careerSnapshot: null,
-            npcs: NPC_DEFINITIONS,
-            npcDialogue: { activeNpcId: null, currentLineIndex: 0, isOpen: false },
-            interactiveObjects: INTERACTIVE_OBJECT_DEFINITIONS,
-            weather: { current: 'clear', intensity: 0, nextChangeAt: Date.now() + 300000, lightningFlash: false },
-            ambientSound: { enabled: true, activeSounds: [] },
-            deskCustomization: { decoration: 'default', deskColor: '#f0f0f0', chairColor: '#2d2d2d', monitorCount: 3 },
-            coffeeBoost: { active: false, expiresAt: null, timeAddedMinutes: 2 },
-          };
-
-          for (const [key, defaultValue] of Object.entries(defaults)) {
-            if (savedState[key] === undefined) {
-              savedState[key] = defaultValue;
-            }
-          }
-
-          // Apply the loaded state
           set({
             player: savedState.player,
             settings: savedState.settings,
@@ -1462,97 +1446,60 @@ export const useGameStore = create<GameState>()(
             playerPosition: savedState.playerPosition,
             lastSavedAt: savedState.lastSavedAt,
             sessionHistory: savedState.sessionHistory || [],
-            tutorial: savedState.tutorial || { active: false, step: 'welcome', skipped: false, graduationShown: false },
-            sandboxState: savedState.sandboxState || { active: false, activeLabId: null, showSolution: false, showDiff: false },
+            tutorial: savedState.tutorial || defaults.tutorial,
+            sandboxState: savedState.sandboxState || defaults.sandboxState,
+            careerSnapshot: savedState.careerSnapshot ?? null,
             npcs: savedState.npcs || NPC_DEFINITIONS,
-            npcDialogue: savedState.npcDialogue || { activeNpcId: null, currentLineIndex: 0, isOpen: false },
+            npcDialogue: (savedState as any).npcDialogue || { activeNpcId: null, currentLineIndex: 0, isOpen: false },
             interactiveObjects: savedState.interactiveObjects || INTERACTIVE_OBJECT_DEFINITIONS,
-            weather: savedState.weather || { current: 'clear', intensity: 0, nextChangeAt: Date.now() + 300000, lightningFlash: false },
-            ambientSound: savedState.ambientSound || { enabled: true, activeSounds: [] },
-            deskCustomization: savedState.deskCustomization || { decoration: 'default', deskColor: '#f0f0f0', chairColor: '#2d2d2d', monitorCount: 3 },
-            coffeeBoost: savedState.coffeeBoost || { active: false, expiresAt: null, timeAddedMinutes: 2 },
-            uptime: savedState.uptime || {
-              sessionId: null, isTracking: false, startedAt: null,
-              nodes: {}, totalUptimeSeconds: 0, totalDowntimeSeconds: 0,
-              uptimePercentage: 100, pointsEarned: 0, totalIncidents: 0,
-            },
-            // Always clear transient runtime state
+            weather: savedState.weather || defaults.weather,
+            ambientSound: savedState.ambientSound || defaults.ambientSound,
+            deskCustomization: savedState.deskCustomization || defaults.deskCustomization,
+            coffeeBoost: savedState.coffeeBoost || defaults.coffeeBoost,
+            shopState: savedState.shopState || defaults.shopState,
+            prestigeState: savedState.prestigeState || defaults.prestigeState,
+            dailyChallengeState: savedState.dailyChallengeState ?? null,
+            uptime: savedState.uptime || defaults.uptime,
             uptimeWs: null,
             ticketTimerInterval: null,
             ticketTimeRemaining: null,
             movement: { forward: false, backward: false, left: false, right: false },
           });
 
-          // If a ticket was loaded, recompute timer and restart it
           const loadedTicket = get().activeTicket;
           if (loadedTicket?.startedAt && loadedTicket.timeLimit) {
             const elapsed = Date.now() - loadedTicket.startedAt;
             const totalMs = loadedTicket.timeLimit * 60 * 1000;
             const remaining = Math.max(0, totalMs - elapsed);
             set({ ticketTimeRemaining: remaining });
-            // Restart timer if time remains
-            if (remaining > 0 && loadedTicket.status === 'active') {
-              get().startTicketTimer();
-            }
+            if (remaining > 0 && loadedTicket.status === 'active') get().startTicketTimer();
           }
 
           return true;
         } catch (err) {
-          console.error('Failed to load game:', err);
+          if (err instanceof NewerSaveVersionError) console.error(err.message);
+          else console.error('Failed to load game:', err);
           return false;
         }
       },
 
       exportSave: () => {
-        const state = get();
-        const saveData = {
-          player: state.player,
-          settings: state.settings,
-          inventory: state.inventory,
-          activeTicket: state.activeTicket,
-          activeLab: state.activeLab,
-          availableTickets: state.availableTickets,
-          currentView: state.currentView,
-          timeOfDay: state.timeOfDay,
-          currentFloor: state.currentFloor,
-          elevatorOpen: state.elevatorOpen,
-          connectedNodeId: state.connectedNodeId,
-          playerPosition: state.playerPosition,
-          lastSavedAt: Date.now(),
-          uptime: {
-            ...state.uptime,
-            isTracking: false,
-            sessionId: null,
-          },
-          sessionHistory: state.sessionHistory,
-          tutorial: state.tutorial,
-          sandboxState: state.sandboxState,
-          _saveVersion: 4,
-        };
-        return JSON.stringify({ state: saveData, version: 5, exportedAt: new Date().toISOString() }, null, 2);
+        const now = Date.now();
+        return JSON.stringify(createSaveEnvelope(buildPersistedGameState(get(), now), new Date(now)), null, 2);
       },
 
       importSave: (json: string) => {
         try {
-          const parsed = JSON.parse(json);
-          const savedState = parsed.state || parsed;
-
-          // Validate minimal structure
-          if (!savedState.player || !savedState.settings) {
+          const savedState = parseSavePayload(json, getSaveDefaults());
+          if (!savedState?.player || !savedState.settings) {
             console.error('Invalid save file: missing required fields');
             return false;
           }
-
-          // Store as if it were a load
-          localStorage.setItem('netops-tower-save', JSON.stringify({
-            state: savedState,
-            version: parsed.version || 4,
-          }));
-
-          // Trigger load
+          localStorage.setItem('netops-tower-save', JSON.stringify({ state: savedState, version: savedState.saveVersion }));
           return get().loadGame();
         } catch (err) {
-          console.error('Failed to import save:', err);
+          if (err instanceof NewerSaveVersionError) console.error(err.message);
+          else console.error('Failed to import save:', err);
           return false;
         }
       },
@@ -2138,100 +2085,21 @@ export const useGameStore = create<GameState>()(
     }),
     {
       name: 'netops-tower-save',
-      version: 6,
+      version: SAVE_SYSTEM_VERSION,
       migrate: (persistedState: any, _version: number) => {
-        // Migration v0 → v1: old format only had player, settings, inventory
-        // Fill in defaults for all the new fields introduced in v1
-        if (_version < 1) {
-          persistedState = {
-            ...persistedState,
-            activeTicket: persistedState.activeTicket ?? null,
-            activeLab: persistedState.activeLab ?? null,
-            availableTickets: persistedState.availableTickets ?? SAMPLE_TICKETS,
-            currentView: persistedState.currentView ?? 'office',
-            timeOfDay: persistedState.timeOfDay ?? 14,
-            currentFloor: persistedState.currentFloor ?? 'basement',
-            elevatorOpen: persistedState.elevatorOpen ?? false,
-            connectedNodeId: persistedState.connectedNodeId ?? null,
-            playerPosition: persistedState.playerPosition ?? { x: 0, y: 0, z: -1, rotation: 0, pose: 'seated', isMoving: false },
-            lastSavedAt: persistedState.lastSavedAt ?? null,
-            uptime: persistedState.uptime ?? {
-              sessionId: null, isTracking: false, startedAt: null,
-              nodes: {}, totalUptimeSeconds: 0, totalDowntimeSeconds: 0,
-              uptimePercentage: 100, pointsEarned: 0, totalIncidents: 0,
-            },
-          };
+        try {
+          return migrateSaveState(persistedState, _version, getSaveDefaults());
+        } catch (err) {
+          if (err instanceof NewerSaveVersionError) {
+            console.error(err.message);
+            return persistedState;
+          }
+          throw err;
         }
-        // Migration v1 → v2: add sessionHistory
-        if (_version < 2) {
-          persistedState.sessionHistory = persistedState.sessionHistory ?? [];
-        }
-        // Migration v2 → v3: add tutorial state
-        if (_version < 3) {
-          persistedState.tutorial = persistedState.tutorial ?? {
-            active: false,
-            step: 'welcome',
-            skipped: false,
-            graduationShown: false,
-          };
-        }
-        // Migration v3 → v4: add sandbox state
-        if (_version < 4) {
-          persistedState.sandboxState = persistedState.sandboxState ?? {
-            active: false,
-            activeLabId: null,
-            showSolution: false,
-            showDiff: false,
-          };
-          persistedState.careerSnapshot = persistedState.careerSnapshot ?? null;
-        }
-        // Migration v4 -> v5: add Sprint 8 fields
-        if (_version < 5) {
-          persistedState.npcs = NPC_DEFINITIONS;
-          persistedState.npcDialogue = { activeNpcId: null, currentLineIndex: 0, isOpen: false };
-          persistedState.interactiveObjects = INTERACTIVE_OBJECT_DEFINITIONS;
-          persistedState.weather = { current: 'clear', intensity: 0, nextChangeAt: Date.now() + 300000, lightningFlash: false };
-          persistedState.ambientSound = { enabled: true, activeSounds: [] };
-          persistedState.deskCustomization = { decoration: 'default', deskColor: '#f0f0f0', chairColor: '#2d2d2d', monitorCount: 3 };
-          persistedState.coffeeBoost = { active: false, expiresAt: null, timeAddedMinutes: 2 };
-        }
-        // Migration v5 -> v6: add Sprint 7 fields
-        if (_version < 6) {
-          persistedState.shopState = persistedState.shopState ?? { ownedItems: [], activeConsumables: [] };
-          persistedState.prestigeState = persistedState.prestigeState ?? { prestigeLevel: 0, prestigeMultiplier: 1.0, persistedUpgrades: [] };
-          persistedState.dailyChallengeState = persistedState.dailyChallengeState ?? null;
-        }
-        return persistedState;
       },
       partialize: (state) => ({
-        player: state.player,
-        settings: state.settings,
-        inventory: state.inventory,
-        activeTicket: state.activeTicket,
-        activeLab: state.activeLab,
-        availableTickets: state.availableTickets,
-        currentView: state.currentView,
-        timeOfDay: state.timeOfDay,
-        currentFloor: state.currentFloor,
-        elevatorOpen: state.elevatorOpen,
-        connectedNodeId: state.connectedNodeId,
-        playerPosition: state.playerPosition,
-        lastSavedAt: Date.now(),
-        uptime: { ...state.uptime, isTracking: false, sessionId: null },
-        sessionHistory: state.sessionHistory,
-        tutorial: state.tutorial,
-        sandboxState: state.sandboxState,
-        // Sprint 8 persistence
-        npcs: state.npcs,
-        interactiveObjects: state.interactiveObjects,
-        weather: state.weather,
-        ambientSound: state.ambientSound,
-        deskCustomization: state.deskCustomization,
-        coffeeBoost: state.coffeeBoost,
-        // Sprint 7 persistence
-        shopState: state.shopState,
-        prestigeState: state.prestigeState,
-        dailyChallengeState: state.dailyChallengeState,
+        ...buildPersistedGameState(state),
+        saveVersion: SAVE_SYSTEM_VERSION,
       }),
       onRehydrateStorage: () => {
         return (hydratedState, error) => {

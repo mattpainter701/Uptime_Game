@@ -1,6 +1,25 @@
 // Sprint 7: Shop Data Tests
 import { describe, expect, it } from 'vitest';
+import type { BuffType, ShopCategory } from '../types/game';
 import { SHOP_ITEMS, SHOP_CATEGORIES, getShopItem, getItemsByCategory, getItemsByLevel } from './shopData';
+
+const validCategoryIds = new Set<ShopCategory>([
+  'office-upgrade',
+  'certification',
+  'tool',
+  'consumable',
+  'cosmetic',
+  'specialty',
+]);
+
+const validBuffTypes = new Set<BuffType>([
+  'xp_multiplier',
+  'credit_multiplier',
+  'reputation_multiplier',
+  'time_extension',
+  'hint_discount',
+  'item_drop_bonus',
+]);
 
 describe('shopData', () => {
   it('contains exactly 35 shop items', () => {
@@ -28,6 +47,46 @@ describe('shopData', () => {
       expect(item.requiredLevel).toBeGreaterThanOrEqual(1);
       expect(item.icon).toBeTruthy();
       expect(item.maxPurchases).toBeGreaterThanOrEqual(1);
+    }
+  });
+
+  it('shop item content matches the lightweight runtime schema', () => {
+    const seenIds = new Set<string>();
+
+    for (const item of SHOP_ITEMS) {
+      expect(typeof item.id).toBe('string');
+      expect(seenIds.has(item.id)).toBe(false);
+      seenIds.add(item.id);
+
+      expect(typeof item.name).toBe('string');
+      expect(typeof item.description).toBe('string');
+      expect(validCategoryIds.has(item.category)).toBe(true);
+      expect(Number.isInteger(item.cost)).toBe(true);
+      expect(item.cost).toBeGreaterThan(0);
+      expect(Number.isInteger(item.requiredLevel)).toBe(true);
+      expect(item.requiredLevel).toBeGreaterThanOrEqual(1);
+      expect(typeof item.icon).toBe('string');
+      expect(Number.isInteger(item.maxPurchases)).toBe(true);
+      expect(item.maxPurchases).toBeGreaterThanOrEqual(1);
+
+      if (item.buff) {
+        expect(validBuffTypes.has(item.buff.type)).toBe(true);
+        expect(typeof item.buff.value).toBe('number');
+        expect(typeof item.buff.isFlat).toBe('boolean');
+        expect(item.buff.duration).toBeUndefined();
+      }
+
+      if (item.consumable) {
+        expect(validBuffTypes.has(item.consumable.type)).toBe(true);
+        expect(typeof item.consumable.value).toBe('number');
+        expect(typeof item.consumable.isFlat).toBe('boolean');
+        expect(Number.isInteger(item.consumable.duration)).toBe(true);
+        expect(item.consumable.duration).toBeGreaterThan(0);
+      }
+
+      if (item.officeUpgrade) {
+        expect(typeof item.officeUpgrade).toBe('string');
+      }
     }
   });
 
@@ -115,7 +174,7 @@ describe('shopData', () => {
   });
 
   it('specialty items have unique properties', () => {
-    const specialty = getItemsByCategory('specialty');
+    expect(getItemsByCategory('specialty').length).toBe(4);
     // Uptime Insurance — no buff (special mechanic)
     const insurance = getShopItem('specialty-uptime-insurance');
     expect(insurance).toBeDefined();
